@@ -62,7 +62,7 @@ def _inspect_npz(path_str: str) -> dict[str, Any]:
     return out
 
 
-def _points_preview(path_str: str, key: str = "vertices", sample_index: int = 0, max_points: int = 2048) -> dict[str, Any]:
+def _points_preview(path_str: str, key: str = "vertices", sample_index: int = 0, max_points: int = 4096) -> dict[str, Any]:
     path = _safe_resolve(path_str)
     data = np.load(path, allow_pickle=False)
     if key not in data.files:
@@ -93,6 +93,95 @@ def _points_preview(path_str: str, key: str = "vertices", sample_index: int = 0,
         "num_points_total": int(n),
         "num_points_returned": int(pts.shape[0]),
         "points": pts.astype(np.float32).round(6).tolist(),
+    }
+
+
+def _image_to_pointcloud(payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a lightweight 3D point cloud from uploaded image pixels.
+
+    This is a CPU-friendly preview/proxy (depth-from-luminance), not a true
+    photo-to-SMPL reconstruction model.
+    """
+    name = str(payload.get("name", "image")).strip() or "image"
+    width = int(payload.get("width", 0))
+    height = int(payload.get("height", 0))
+    pixels = payload.get("pixels")
+    if width < 2 or height < 2 or width > 256 or height > 256:
+        raise ValueError("width/height must be between 2 and 256")
+    if not isinstance(pixels, list) or len(pixels) != width * height:
+        raise ValueError("pixels must be a flat list of length width*height")
+
+    arr = np.asarray(pixels, dtype=np.float32).reshape(height, width)
+    # Normalize to [0,1]
+    if arr.max() > 1.0:
+        arr = arr / 255.0
+    arr = np.clip(arr, 0.0, 1.0)
+
+    # Optional background suppression: ignore near-white/near-black low-contrast borders using Otsu-like simple threshold
+    threshold = float(payload.get("threshold", 0.08))
+    mask = np.ones_like(arr, dtype=bool)
+    mode = str(payload.get("mode", "luma"))
+    if mode == "subject":
+        # keep pixels that differ from median background
+        med = float(np.median(arr))
+        mask = np.abs(arr - med) > threshold
+        # if mask removes too much, fall back to full image
+        if mask.sum() < max(64, (width * height) // 20):
+            mask = np.ones_like(arr, dtype=bool)
+
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        ys, xs = np.where(np.ones_like(arr, dtype=bool))
+
+    z = arr[ys, xs]
+    # center and scale image coords
+    x = (xs.astype(np.float32) / (width - 1) - 0.5) * 1.2
+    y = (0.5 - ys.astype(np.float32) / (height - 1)) * 1.2
+    # depth from luminance; emphasize subject
+    depth = (z - 0.5) * 0.35
+
+    # build a mild "body-like" volume by adding a mirrored back layer for non-flat 3D look
+    front = np.stack([x, y, depth], axis=1)
+    back = np.stack([x, y, -depth * 0.35 - 0.05], axis=1)
+    pts = np.concatenate([front, back], axis=0).astype(np.float32)
+
+    # deterministic downsample if huge
+    max_points = int(payload.get("max_points", 12000))
+    if pts.shape[0] > max_points:
+        idx = np.linspace(0, pts.shape[0] - 1, max_points, dtype=np.int64)
+        pts = pts[idx]
+
+    # normalize
+    center = pts.mean(axis=0)
+    pts = pts - center
+    scale = float(np.max(np.linalg.norm(pts, axis=1)))
+    if scale > 0:
+        pts = pts / scale
+
+    out_dir = Path(payload.get("out_dir", "outputs/image_to_3d"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in Path(name).stem)[:40] or "image"
+    out_path = out_dir / f"{stem}_pointcloud.npz"
+    meta = {
+        "source": "image_upload_proxy",
+        "mode": mode,
+        "note": "Lightweight depth-from-luminance point cloud preview. Not a true photo-to-SMPL reconstruction.",
+        "width": width,
+        "height": height,
+    }
+    np.savez_compressed(out_path, vertices=pts[None, ...].astype(np.float32), meta_json=np.asarray(json.dumps(meta)))
+
+    # return preview points
+    preview = pts
+    if preview.shape[0] > 4096:
+        idx = np.linspace(0, preview.shape[0] - 1, 4096, dtype=np.int64)
+        preview = preview[idx]
+    return {
+        "ok": True,
+        "path": str(out_path),
+        "meta": meta,
+        "num_points_total": int(pts.shape[0]),
+        "points": preview.astype(np.float32).round(6).tolist(),
     }
 
 
@@ -164,25 +253,57 @@ INDEX_HTML = r"""<!doctype html>
   <style>
     :root { --bg:#0b1020; --card:#121a2f; --muted:#93a4c7; --text:#e8eefc; --accent:#6ea8fe; --border:#223055; }
     *{box-sizing:border-box} body{margin:0;font-family:Inter,ui-sans-serif,system-ui,Segoe UI,Arial;background:linear-gradient(180deg,#0b1020,#0e1630);color:var(--text)}
-    .wrap{max-width:1280px;margin:0 auto;padding:24px} h1{margin:0 0 6px;font-size:28px}.sub{color:var(--muted);margin-bottom:20px}
+    .wrap{max-width:1380px;margin:0 auto;padding:24px} h1{margin:0 0 6px;font-size:28px}.sub{color:var(--muted);margin-bottom:20px}
     .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.card{background:rgba(18,26,47,.94);border:1px solid var(--border);border-radius:14px;padding:16px}
     .card h2{margin:0 0 12px;font-size:18px} label{display:block;font-size:12px;color:var(--muted);margin:8px 0 4px}
     input,select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #2a3a63;background:#0d1530;color:var(--text)}
     .row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
     button{margin-top:12px;background:var(--accent);color:#081225;border:0;padding:10px 14px;border-radius:10px;font-weight:700;cursor:pointer}
-    pre{white-space:pre-wrap;word-break:break-word;background:#0a1126;border:1px solid #223055;padding:12px;border-radius:10px;color:#d7e3ff;max-height:320px;overflow:auto}
-    .full{grid-column:1/-1}.small{font-size:12px;color:var(--muted)} #viewer{width:100%;height:420px;border-radius:10px;border:1px solid #223055;background:#050914}
+    button.secondary{background:#33466f;color:#e8eefc}
+    pre{white-space:pre-wrap;word-break:break-word;background:#0a1126;border:1px solid #223055;padding:12px;border-radius:10px;color:#d7e3ff;max-height:280px;overflow:auto}
+    .full{grid-column:1/-1}.small{font-size:12px;color:var(--muted)} #viewer{width:100%;height:460px;border-radius:10px;border:1px solid #223055;background:#050914}
+    #imgPreview{max-width:100%;max-height:220px;border-radius:10px;border:1px solid #223055;display:none;margin-top:10px}
+    .btns{display:flex;gap:8px;flex-wrap:wrap}
     code{background:#0a1126;padding:2px 6px;border-radius:6px}
-    @media (max-width:900px){.grid{grid-template-columns:1fr}.full{grid-column:auto}}
+    @media (max-width:980px){.grid{grid-template-columns:1fr}.full{grid-column:auto}}
   </style>
 </head>
 <body>
   <div class='wrap'>
     <h1>smplfitter-pipeline</h1>
-    <div class='sub'>Local Web UI for synthetic generation, NPZ inspection, proxy benchmarking, and point-cloud preview. For real SMPL/SMPL-X fitting you still need licensed model assets (see README).</div>
+    <div class='sub'>Local Web UI for image-to-3D preview, synthetic generation, NPZ inspection, and proxy benchmarking. Real SMPL fitting/conversion requires licensed body model assets (CLI).</div>
     <div class='grid'>
+
+      <div class='card full'>
+        <h2>1) Image Upload -> 3D View (Preview)</h2>
+        <div class='row'>
+          <div>
+            <label>Upload image (PNG/JPG)</label>
+            <input id='img_file' type='file' accept='image/*' />
+            <label>Mode</label>
+            <select id='img_mode'><option value='luma'>Luminance depth (full image)</option><option value='subject'>Subject-ish mask (simple threshold)</option></select>
+            <label>Depth strength</label>
+            <input id='img_depth' type='number' value='0.35' step='0.05' min='0.05' max='1.5' />
+            <div class='btns'>
+              <button onclick='generateFromImage()'>Generate 3D Preview</button>
+              <button class='secondary' onclick='setView("front")'>Front</button>
+              <button class='secondary' onclick='setView("side")'>Side</button>
+              <button class='secondary' onclick='setView("top")'>Top</button>
+              <button class='secondary' onclick='setView("iso")'>Reset</button>
+            </div>
+            <div class='small' style='margin-top:8px;'>This creates a lightweight depth-from-luminance point cloud for visualization (not a true photo-to-SMPL reconstruction).</div>
+            <img id='imgPreview' alt='preview' />
+            <pre id='img_box'>Upload an image and click Generate 3D Preview.</pre>
+          </div>
+          <div>
+            <div id='viewer'></div>
+            <pre id='viz_box'>3D preview will appear here.</pre>
+          </div>
+        </div>
+      </div>
+
       <div class='card'>
-        <h2>1) Generate Synthetic Sample</h2>
+        <h2>2) Generate Synthetic Sample</h2>
         <div class='row'>
           <div><label>Task</label><select id='gen_task'><option value='fit'>fit (vertices/joints)</option><option value='convert'>convert (params)</option></select></div>
           <div><label>Samples</label><input id='gen_samples' type='number' value='8' min='1' max='128' /></div>
@@ -197,17 +318,17 @@ INDEX_HTML = r"""<!doctype html>
       </div>
 
       <div class='card'>
-        <h2>2) Inspect NPZ</h2>
+        <h2>3) Inspect NPZ</h2>
         <label>NPZ path</label><input id='inspect_path' value='data/synth_fit.npz' />
         <button onclick='inspectNp()'>Inspect</button>
-        <button onclick='refreshFiles()' style='margin-left:8px;background:#33466f;color:#e8eefc;'>Refresh file list</button>
+        <button onclick='refreshFiles()' class='secondary' style='margin-left:8px;'>Refresh file list</button>
         <div class='small' style='margin-top:8px;'>Detected NPZ files:</div>
         <pre id='files_box'>Loading...</pre>
         <pre id='inspect_box'>Ready.</pre>
       </div>
 
       <div class='card'>
-        <h2>3) Run Proxy Benchmark</h2>
+        <h2>4) Run Proxy Benchmark</h2>
         <div class='row'>
           <div><label>Task</label><select id='bench_task'><option value='both'>both</option><option value='fit'>fit</option><option value='convert'>convert</option></select></div>
           <div><label>Samples</label><input id='bench_samples' type='number' value='33' /></div>
@@ -223,15 +344,14 @@ INDEX_HTML = r"""<!doctype html>
       </div>
 
       <div class='card'>
-        <h2>4) Point Cloud Preview</h2>
+        <h2>5) Load NPZ Point Cloud</h2>
         <label>NPZ path</label><input id='viz_path' value='data/synth_fit.npz' />
         <div class='row'>
           <div><label>Array key</label><input id='viz_key' value='vertices' /></div>
           <div><label>Sample index</label><input id='viz_index' type='number' value='0' /></div>
         </div>
         <button onclick='loadPoints()'>Load preview</button>
-        <div id='viewer'></div>
-        <pre id='viz_box'>Load a point-cloud NPZ to preview.</pre>
+        <div class='small'>Loads points from NPZ and displays in the 3D viewer above.</div>
       </div>
 
       <div class='card full'>
@@ -248,24 +368,39 @@ INDEX_HTML = r"""<!doctype html>
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x050914);
     const camera = new THREE.PerspectiveCamera(50, viewer.clientWidth / viewer.clientHeight, 0.01, 100);
-    camera.position.set(0, 0.2, 2.2);
+    camera.position.set(0.8, 0.5, 2.0);
+    camera.lookAt(0,0,0);
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(viewer.clientWidth, viewer.clientHeight);
     viewer.appendChild(renderer.domElement);
-    scene.add(new THREE.AmbientLight(0xffffff, 1.0));
-    scene.add(new THREE.AxesHelper(0.2));
+    scene.add(new THREE.AmbientLight(0xffffff, 1.1));
+    const light = new THREE.DirectionalLight(0xffffff, 0.8); light.position.set(1,2,2); scene.add(light);
+    scene.add(new THREE.AxesHelper(0.25));
     let pointsObj = null;
+    let autoRotate = true;
+
     function setPoints(points) {
       if (pointsObj) { scene.remove(pointsObj); pointsObj.geometry.dispose(); pointsObj.material.dispose(); }
       const geom = new THREE.BufferGeometry();
       const pos = new Float32Array(points.length * 3);
       for (let i=0;i<points.length;i++){ pos[i*3]=points[i][0]; pos[i*3+1]=points[i][1]; pos[i*3+2]=points[i][2]; }
       geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      const mat = new THREE.PointsMaterial({ color: 0x7cc7ff, size: 0.01 });
+      geom.computeBoundingSphere();
+      const mat = new THREE.PointsMaterial({ color: 0x7cc7ff, size: 0.012 });
       pointsObj = new THREE.Points(geom, mat);
       scene.add(pointsObj);
     }
-    function animate(){ requestAnimationFrame(animate); if(pointsObj) pointsObj.rotation.y += 0.003; renderer.render(scene,camera); }
+    window.setPoints = setPoints;
+    window.setView = (name) => {
+      autoRotate = false;
+      if (name === 'front') camera.position.set(0, 0, 2.2);
+      if (name === 'side') camera.position.set(2.2, 0, 0);
+      if (name === 'top') camera.position.set(0, 2.2, 0.01);
+      if (name === 'iso') { camera.position.set(0.8, 0.5, 2.0); autoRotate = true; }
+      camera.lookAt(0,0,0);
+    };
+
+    function animate(){ requestAnimationFrame(animate); if(pointsObj && autoRotate) pointsObj.rotation.y += 0.003; renderer.render(scene,camera); }
     animate();
     window.addEventListener('resize', () => { const w=viewer.clientWidth,h=viewer.clientHeight; camera.aspect=w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h); });
 
@@ -276,6 +411,53 @@ INDEX_HTML = r"""<!doctype html>
       if (!res.ok) throw new Error(data.error || text);
       return data;
     }
+
+    async function imageToPixels(file, maxSize=128) {
+      const img = await new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const image = new Image();
+        image.onload = () => { URL.revokeObjectURL(url); resolve(image); };
+        image.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+        image.src = url;
+      });
+      const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+      const w = Math.max(2, Math.round(img.width * scale));
+      const h = Math.max(2, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const imgData = ctx.getImageData(0,0,w,h).data;
+      const pixels = [];
+      for (let i=0;i<w*h;i++) {
+        const r = imgData[i*4], g = imgData[i*4+1], b = imgData[i*4+2], a = imgData[i*4+3];
+        // luminance; if transparent, treat as white background
+        const lum = a < 10 ? 255 : (0.299*r + 0.587*g + 0.114*b);
+        pixels.push(lum);
+      }
+      return {w,h,pixels,dataUrl: canvas.toDataURL('image/png')};
+    }
+
+    window.generateFromImage = async () => {
+      const fileInput = document.getElementById('img_file');
+      const box = document.getElementById('img_box');
+      if (!fileInput.files || !fileInput.files[0]) { box.textContent = 'Please choose an image file first.'; return; }
+      box.textContent = 'Processing image...';
+      try {
+        const file = fileInput.files[0];
+        const {w,h,pixels,dataUrl} = await imageToPixels(file, 128);
+        const prev = document.getElementById('imgPreview'); prev.src = dataUrl; prev.style.display='block';
+        const payload = { name: file.name, width: w, height: h, pixels, mode: document.getElementById('img_mode').value, max_points: 12000 };
+        const d = await api('/api/image_to_3d', {method:'POST', body: JSON.stringify(payload)});
+        setPoints(d.points);
+        document.getElementById('viz_box').textContent = JSON.stringify({path:d.path, num_points_total:d.num_points_total, preview_points:d.points.length, meta:d.meta}, null, 2);
+        document.getElementById('inspect_path').value = d.path;
+        document.getElementById('viz_path').value = d.path;
+        box.textContent = 'Generated 3D preview from image. Saved: ' + d.path;
+        refreshFiles();
+      } catch (e) { box.textContent = 'Error: ' + e.message; }
+    };
+
     window.refreshFiles = async () => {
       try { const d = await api('/api/files'); document.getElementById('files_box').textContent = JSON.stringify(d.files, null, 2); }
       catch (e) { document.getElementById('files_box').textContent = 'Error: ' + e.message; }
@@ -306,7 +488,7 @@ INDEX_HTML = r"""<!doctype html>
         const path = encodeURIComponent(document.getElementById('viz_path').value);
         const key = encodeURIComponent(document.getElementById('viz_key').value);
         const idx = encodeURIComponent(document.getElementById('viz_index').value);
-        const d = await api(`/api/points?path=${path}&key=${key}&sample_index=${idx}&max_points=2048`);
+        const d = await api(`/api/points?path=${path}&key=${key}&sample_index=${idx}&max_points=4096`);
         setPoints(d.points);
         box.textContent = JSON.stringify({file:d.file,key:d.key,sample_index:d.sample_index,num_points_total:d.num_points_total,num_points_returned:d.num_points_returned}, null, 2);
       } catch (e) { box.textContent = 'Error: ' + e.message; }
@@ -358,7 +540,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = qs.get('path', [''])[0]
                 key = qs.get('key', ['vertices'])[0]
                 sample_index = int(qs.get('sample_index', ['0'])[0])
-                max_points = int(qs.get('max_points', ['2048'])[0])
+                max_points = int(qs.get('max_points', ['4096'])[0])
                 return self._send_json(200, {'ok': True, **_points_preview(path, key=key, sample_index=sample_index, max_points=max_points)})
             self._send_json(404, {'ok': False, 'error': 'Not found'})
         except Exception as e:
@@ -372,6 +554,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, _generate(payload))
             if parsed.path == '/api/benchmark':
                 return self._send_json(200, _run_benchmark(payload))
+            if parsed.path == '/api/image_to_3d':
+                return self._send_json(200, _image_to_pointcloud(payload))
             self._send_json(404, {'ok': False, 'error': 'Not found'})
         except Exception as e:
             self._send_json(400, {'ok': False, 'error': str(e)})

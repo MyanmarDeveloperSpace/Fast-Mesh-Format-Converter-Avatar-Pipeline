@@ -203,12 +203,13 @@ python -m smplfitter_pipeline.cli serve --host 127.0.0.1 --port 8000
 `
 
 Then open http://127.0.0.1:8000/ (it auto-opens by default). The Web UI supports:
+- **image upload -> 3D preview** (depth-from-luminance point cloud, CPU-friendly demo)
 - synthetic sample generation
 - NPZ inspection
 - proxy benchmark (no SMPL assets)
 - point-cloud preview (for ertices arrays)
 
-> Note: Real SMPL/SMPL-X fitting/conversion in this UI is not enabled by default because it requires licensed model assets. Use the CLI convert commands after placing assets in ody_models/.
+> Note: The image upload feature is a **visual 3D preview** (depth-from-luminance point cloud), not a true photo-to-SMPL reconstruction. Real SMPL/SMPL-X fitting/conversion still requires licensed body model assets and is done via CLI commands after placing assets in ody_models/.
 
 ### B) Quick smoke test (no SMPL assets required)
 
@@ -385,5 +386,7 @@ python -m py_compile src/smplfitter_pipeline/*.py scripts/generate_synthetic_sam
 
 This repository's code is released under the **MIT License** (see `pyproject.toml` metadata).  
 Body model assets (SMPL/SMPL-X/SMPL+H) remain under their respective official licenses.
+
+
 
 
