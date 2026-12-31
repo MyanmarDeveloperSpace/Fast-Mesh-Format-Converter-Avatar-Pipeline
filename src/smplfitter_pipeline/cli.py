@@ -1,10 +1,12 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+import numpy as np
 
 
 def _add_common_model_args(p: argparse.ArgumentParser) -> None:
@@ -20,7 +22,9 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=0, help="Deterministic seed for subset/synthetic generation")
 
 
-def _config_from_args(args: argparse.Namespace) -> ConversionConfig:
+def _config_from_args(args: argparse.Namespace):
+    from .converter import ConversionConfig
+
     subset = None if args.vertex_subset == 0 else int(args.vertex_subset)
     return ConversionConfig(
         device=args.device,
@@ -39,6 +43,8 @@ def _load_npz_inputs(path: Path) -> dict[str, np.ndarray]:
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
+    from .converter import SMPLFitterConverter, maybe_export_obj, save_npz
+
     cfg = _config_from_args(args)
     conv = SMPLFitterConverter(cfg)
     out_dir = Path(args.out_dir)
@@ -99,6 +105,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
     """Benchmark using synthetic data by default (safe on 8GB RAM, no licensed assets required)."""
+    from .benchmark import benchmark_fit, save_report
     from .synthetic import generate_synthetic_fit_task, generate_synthetic_conversion_task  # lazy import
 
     cfg = _config_from_args(args)
@@ -115,27 +122,30 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             noise_std=args.noise_std,
             seed=args.seed,
         )
-        # Use a lightweight fake fitter path when real models are unavailable: measure numpy/torch overhead.
-        # For real smplfitter benchmark, load_target_model and call fit_vertices.
-        def run_fit():
-            # Synthetic "fit" proxy: least-squares shape/translation solve over batches.
+
+        def run_fit_proxy():
+            # Synthetic "fit" proxy: lightweight batched mean op.
             # This keeps the command runnable without SMPL assets; real mode is below.
             v = task["vertices"]
             bsz = cfg.batch_size
             for i in range(0, len(v), bsz):
                 chunk = v[i : i + bsz]
-                _ = chunk.mean(axis=1)  # cheap placeholder work
+                _ = chunk.mean(axis=1)
 
         if args.real:
+            from .converter import SMPLFitterConverter
+
             conv = SMPLFitterConverter(cfg)
             conv.load_target_model(args.model, gender=args.gender, model_root=args.model_root, num_betas=args.num_betas)
+
             def run_fit_real():
                 conv.fit_vertices(task["vertices"])
+
             run = run_fit_real
             name = f"real-fit-{args.model}"
             notes = "Real smplfitter fit on synthetic/randomized vertices (or loaded model space)."
         else:
-            run = run_fit
+            run = run_fit_proxy
             name = "synthetic-proxy-fit"
             notes = "Proxy benchmark (no SMPL assets). Use --real with body models for actual smplfitter timings."
 
@@ -154,6 +164,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
     if args.task in ("convert", "both"):
         task = generate_synthetic_conversion_task(num_samples=args.samples, num_betas=args.num_betas, seed=args.seed)
+
         def run_convert_proxy():
             p = task["pose_rotvecs"]
             b = task["shape_betas"]
@@ -164,10 +175,14 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         if args.real:
             if not args.src_model or not args.dst_model:
                 raise SystemExit("--src-model and --dst-model required for --real convert benchmark")
+            from .converter import SMPLFitterConverter
+
             conv = SMPLFitterConverter(cfg)
             conv.load_converter(args.src_model, args.dst_model, args.src_gender, args.dst_gender, args.model_root, args.num_betas)
+
             def run_convert_real():
                 conv.convert_params(task["pose_rotvecs"], task["shape_betas"], task["trans"])
+
             run = run_convert_real
             name = f"real-convert-{args.src_model}-to-{args.dst_model}"
             notes = "Real smplfitter parametric conversion."
