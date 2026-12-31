@@ -203,7 +203,7 @@ python -m smplfitter_pipeline.cli serve --host 127.0.0.1 --port 8000
 `
 
 Then open http://127.0.0.1:8000/ (it auto-opens by default). The Web UI supports:
-- **image upload -> 3D preview** (depth-from-luminance point cloud, CPU-friendly demo)
+- **image upload -> 3D preview** (subject-crop + depth-from-luminance point cloud using input image colors, CPU-friendly demo)
 - synthetic sample generation
 - NPZ inspection
 - proxy benchmark (no SMPL assets)
@@ -386,6 +386,7 @@ python -m py_compile src/smplfitter_pipeline/*.py scripts/generate_synthetic_sam
 
 This repository's code is released under the **MIT License** (see `pyproject.toml` metadata).  
 Body model assets (SMPL/SMPL-X/SMPL+H) remain under their respective official licenses.
+
 
 
 

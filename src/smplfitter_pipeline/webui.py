@@ -106,8 +106,9 @@ def _image_to_pointcloud(payload: dict[str, Any]) -> dict[str, Any]:
     width = int(payload.get("width", 0))
     height = int(payload.get("height", 0))
     pixels = payload.get("pixels")
-    if width < 2 or height < 2 or width > 256 or height > 256:
-        raise ValueError("width/height must be between 2 and 256")
+    colors = payload.get("colors")  # optional flat RGB list [r,g,b,...]
+    if width < 2 or height < 2 or width > 512 or height > 512:
+        raise ValueError("width/height must be between 2 and 512")
     if not isinstance(pixels, list) or len(pixels) != width * height:
         raise ValueError("pixels must be a flat list of length width*height")
 
@@ -117,39 +118,63 @@ def _image_to_pointcloud(payload: dict[str, Any]) -> dict[str, Any]:
         arr = arr / 255.0
     arr = np.clip(arr, 0.0, 1.0)
 
-    # Optional background suppression: ignore near-white/near-black low-contrast borders using Otsu-like simple threshold
-    threshold = float(payload.get("threshold", 0.08))
+    rgb = None
+    if isinstance(colors, list) and len(colors) == width * height * 3:
+        rgb = np.asarray(colors, dtype=np.float32).reshape(height, width, 3)
+        if rgb.max() > 1.0:
+            rgb = rgb / 255.0
+        rgb = np.clip(rgb, 0.0, 1.0)
+
+    # Background removal / subject mask
+    threshold = float(payload.get("threshold", 0.12))
     mask = np.ones_like(arr, dtype=bool)
-    mode = str(payload.get("mode", "luma"))
+    mode = str(payload.get("mode", "subject"))
     if mode == "subject":
-        # keep pixels that differ from median background
         med = float(np.median(arr))
-        mask = np.abs(arr - med) > threshold
-        # if mask removes too much, fall back to full image
-        if mask.sum() < max(64, (width * height) // 20):
+        # also consider edge background estimate from border pixels
+        border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+        bg = float(np.median(border))
+        ref = bg if abs(bg - med) < 0.25 else med
+        mask = np.abs(arr - ref) > threshold
+        if mask.sum() < max(32, int(width * height * 0.005)):
             mask = np.ones_like(arr, dtype=bool)
 
-    ys, xs = np.where(mask)
-    if len(xs) == 0:
-        ys, xs = np.where(np.ones_like(arr, dtype=bool))
+    # Crop to bounding box to remove outer unneeded part
+    ys_all, xs_all = np.where(mask)
+    if len(xs_all) == 0:
+        ys_all, xs_all = np.where(np.ones_like(arr, dtype=bool))
+    y0, y1 = int(ys_all.min()), int(ys_all.max()) + 1
+    x0, x1 = int(xs_all.min()), int(xs_all.max()) + 1
+    arr_crop = arr[y0:y1, x0:x1]
+    mask_crop = mask[y0:y1, x0:x1]
+    rgb_crop = rgb[y0:y1, x0:x1] if rgb is not None else None
+    ch, cw = arr_crop.shape
 
-    z = arr[ys, xs]
-    # center and scale image coords
-    x = (xs.astype(np.float32) / (width - 1) - 0.5) * 1.2
-    y = (0.5 - ys.astype(np.float32) / (height - 1)) * 1.2
-    # depth from luminance; emphasize subject
-    depth = (z - 0.5) * 0.35
+    ys, xs = np.where(mask_crop)
+    z = arr_crop[ys, xs]
+    # center and scale image coords using cropped dimensions
+    x = (xs.astype(np.float32) / max(1, cw - 1) - 0.5) * 1.2
+    y = (0.5 - ys.astype(np.float32) / max(1, ch - 1)) * 1.2
+    depth_strength = float(payload.get("depth_strength", 0.35))
+    depth = (z - 0.5) * depth_strength
 
-    # build a mild "body-like" volume by adding a mirrored back layer for non-flat 3D look
     front = np.stack([x, y, depth], axis=1)
     back = np.stack([x, y, -depth * 0.35 - 0.05], axis=1)
     pts = np.concatenate([front, back], axis=0).astype(np.float32)
+
+    if rgb_crop is not None:
+        c = rgb_crop[ys, xs]
+        cols = np.concatenate([c, c * 0.75], axis=0).astype(np.float32)
+    else:
+        gray = np.stack([z, z, z], axis=1)
+        cols = np.concatenate([gray, gray * 0.75], axis=0).astype(np.float32)
 
     # deterministic downsample if huge
     max_points = int(payload.get("max_points", 12000))
     if pts.shape[0] > max_points:
         idx = np.linspace(0, pts.shape[0] - 1, max_points, dtype=np.int64)
         pts = pts[idx]
+        cols = cols[idx]
 
     # normalize
     center = pts.mean(axis=0)
@@ -168,20 +193,26 @@ def _image_to_pointcloud(payload: dict[str, Any]) -> dict[str, Any]:
         "note": "Lightweight depth-from-luminance point cloud preview. Not a true photo-to-SMPL reconstruction.",
         "width": width,
         "height": height,
+        "crop_bbox": [x0, y0, x1, y1],
+        "cropped_width": cw,
+        "cropped_height": ch,
     }
-    np.savez_compressed(out_path, vertices=pts[None, ...].astype(np.float32), meta_json=np.asarray(json.dumps(meta)))
+    np.savez_compressed(out_path, vertices=pts[None, ...].astype(np.float32), colors=cols[None, ...].astype(np.float32), meta_json=np.asarray(json.dumps(meta)))
 
     # return preview points
     preview = pts
-    if preview.shape[0] > 4096:
-        idx = np.linspace(0, preview.shape[0] - 1, 4096, dtype=np.int64)
+    preview_colors = cols
+    if preview.shape[0] > 6000:
+        idx = np.linspace(0, preview.shape[0] - 1, 6000, dtype=np.int64)
         preview = preview[idx]
+        preview_colors = preview_colors[idx]
     return {
         "ok": True,
         "path": str(out_path),
         "meta": meta,
         "num_points_total": int(pts.shape[0]),
         "points": preview.astype(np.float32).round(6).tolist(),
+        "colors": preview_colors.astype(np.float32).round(4).tolist(),
     }
 
 
@@ -281,7 +312,7 @@ INDEX_HTML = r"""<!doctype html>
             <label>Upload image (PNG/JPG)</label>
             <input id='img_file' type='file' accept='image/*' />
             <label>Mode</label>
-            <select id='img_mode'><option value='luma'>Luminance depth (full image)</option><option value='subject'>Subject-ish mask (simple threshold)</option></select>
+            <select id='img_mode'><option value='subject'>Subject crop (remove outer background)</option><option value='luma'>Full image (no crop)</option></select>
             <label>Depth strength</label>
             <input id='img_depth' type='number' value='0.35' step='0.05' min='0.05' max='1.5' />
             <div class='btns'>
@@ -291,11 +322,13 @@ INDEX_HTML = r"""<!doctype html>
               <button class='secondary' onclick='setView("top")'>Top</button>
               <button class='secondary' onclick='setView("iso")'>Reset</button>
             </div>
-            <div class='small' style='margin-top:8px;'>This creates a lightweight depth-from-luminance point cloud for visualization (not a true photo-to-SMPL reconstruction).</div>
+            <div class='small' style='margin-top:8px;'>Preview uses your uploaded image colors and crops to the detected subject area (simple background threshold). It is a lightweight 3D preview, not true photo-to-SMPL reconstruction.</div>
+            <label style='margin-top:10px;'>Input image</label>
             <img id='imgPreview' alt='preview' />
             <pre id='img_box'>Upload an image and click Generate 3D Preview.</pre>
           </div>
           <div>
+            <label>3D output (from input image)</label>
             <div id='viewer'></div>
             <pre id='viz_box'>3D preview will appear here.</pre>
           </div>
@@ -379,14 +412,19 @@ INDEX_HTML = r"""<!doctype html>
     let pointsObj = null;
     let autoRotate = true;
 
-    function setPoints(points) {
+    function setPoints(points, colors=null) {
       if (pointsObj) { scene.remove(pointsObj); pointsObj.geometry.dispose(); pointsObj.material.dispose(); }
       const geom = new THREE.BufferGeometry();
       const pos = new Float32Array(points.length * 3);
       for (let i=0;i<points.length;i++){ pos[i*3]=points[i][0]; pos[i*3+1]=points[i][1]; pos[i*3+2]=points[i][2]; }
       geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      if (colors && colors.length === points.length) {
+        const col = new Float32Array(colors.length * 3);
+        for (let i=0;i<colors.length;i++){ col[i*3]=colors[i][0]; col[i*3+1]=colors[i][1]; col[i*3+2]=colors[i][2]; }
+        geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      }
       geom.computeBoundingSphere();
-      const mat = new THREE.PointsMaterial({ color: 0x7cc7ff, size: 0.012 });
+      const mat = new THREE.PointsMaterial({ size: 0.012, vertexColors: !!(colors && colors.length===points.length), color: 0x7cc7ff });
       pointsObj = new THREE.Points(geom, mat);
       scene.add(pointsObj);
     }
@@ -412,7 +450,7 @@ INDEX_HTML = r"""<!doctype html>
       return data;
     }
 
-    async function imageToPixels(file, maxSize=128) {
+    async function imageToPixels(file, maxSize=160) {
       const img = await new Promise((resolve, reject) => {
         const url = URL.createObjectURL(file);
         const image = new Image();
@@ -429,13 +467,17 @@ INDEX_HTML = r"""<!doctype html>
       ctx.drawImage(img, 0, 0, w, h);
       const imgData = ctx.getImageData(0,0,w,h).data;
       const pixels = [];
+      const colors = [];
       for (let i=0;i<w*h;i++) {
         const r = imgData[i*4], g = imgData[i*4+1], b = imgData[i*4+2], a = imgData[i*4+3];
-        // luminance; if transparent, treat as white background
-        const lum = a < 10 ? 255 : (0.299*r + 0.587*g + 0.114*b);
+        const rr = a < 10 ? 255 : r;
+        const gg = a < 10 ? 255 : g;
+        const bb = a < 10 ? 255 : b;
+        const lum = (0.299*rr + 0.587*gg + 0.114*bb);
         pixels.push(lum);
+        colors.push(rr, gg, bb);
       }
-      return {w,h,pixels,dataUrl: canvas.toDataURL('image/png')};
+      return {w,h,pixels,colors,dataUrl: canvas.toDataURL('image/png')};
     }
 
     window.generateFromImage = async () => {
@@ -445,11 +487,11 @@ INDEX_HTML = r"""<!doctype html>
       box.textContent = 'Processing image...';
       try {
         const file = fileInput.files[0];
-        const {w,h,pixels,dataUrl} = await imageToPixels(file, 128);
+        const {w,h,pixels,colors,dataUrl} = await imageToPixels(file, 160);
         const prev = document.getElementById('imgPreview'); prev.src = dataUrl; prev.style.display='block';
-        const payload = { name: file.name, width: w, height: h, pixels, mode: document.getElementById('img_mode').value, max_points: 12000 };
+        const payload = { name: file.name, width: w, height: h, pixels, colors, mode: document.getElementById('img_mode').value, max_points: 16000, depth_strength: Number(document.getElementById('img_depth').value || 0.35) };
         const d = await api('/api/image_to_3d', {method:'POST', body: JSON.stringify(payload)});
-        setPoints(d.points);
+        setPoints(d.points, d.colors || null);
         document.getElementById('viz_box').textContent = JSON.stringify({path:d.path, num_points_total:d.num_points_total, preview_points:d.points.length, meta:d.meta}, null, 2);
         document.getElementById('inspect_path').value = d.path;
         document.getElementById('viz_path').value = d.path;
@@ -577,3 +619,9 @@ def serve(host: str = '127.0.0.1', port: int = 8000, open_browser: bool = True) 
         pass
     finally:
         server.server_close()
+
+
+
+
+
+
