@@ -196,7 +196,21 @@ pip install -e .[dev]
 
 ## How to run
 
-### A) Quick smoke test (no SMPL assets required)
+### A) Start Web UI (local)
+
+`ash
+python -m smplfitter_pipeline.cli serve --host 127.0.0.1 --port 8000
+`
+
+Then open http://127.0.0.1:8000/ (it auto-opens by default). The Web UI supports:
+- synthetic sample generation
+- NPZ inspection
+- proxy benchmark (no SMPL assets)
+- point-cloud preview (for ertices arrays)
+
+> Note: Real SMPL/SMPL-X fitting/conversion in this UI is not enabled by default because it requires licensed model assets. Use the CLI convert commands after placing assets in ody_models/.
+
+### B) Quick smoke test (no SMPL assets required)
 
 Generate small synthetic samples:
 
@@ -221,7 +235,7 @@ Outputs:
 - `reports/smoke_proxy.json`
 - `reports/smoke_proxy.md`
 
-### B) Real fit: vertices/point cloud -> SMPL parameters (requires assets)
+### C) Real fit: vertices/point cloud -> SMPL parameters (requires assets)
 
 Input NPZ must contain `vertices` with shape `(B, N, 3)` (optional `joints` with shape `(B, J, 3)`).
 
@@ -250,7 +264,7 @@ Optional mesh export (off by default; can use more RAM/disk):
 python -m smplfitter_pipeline.cli convert --mode vertices ... --export-mesh
 ```
 
-### C) Real conversion: SMPL -> SMPL-X (requires assets)
+### D) Real conversion: SMPL -> SMPL-X (requires assets)
 
 Input NPZ must contain `pose_rotvecs`, `shape_betas`, `trans`.
 
@@ -272,7 +286,7 @@ python -m smplfitter_pipeline.cli convert \
 
 For SMPL-X -> SMPL, swap `--src-model` and `--dst-model`.
 
-### D) Real benchmark (requires assets)
+### E) Real benchmark (requires assets)
 
 ```bash
 python -m smplfitter_pipeline.cli benchmark \
@@ -371,3 +385,5 @@ python -m py_compile src/smplfitter_pipeline/*.py scripts/generate_synthetic_sam
 
 This repository's code is released under the **MIT License** (see `pyproject.toml` metadata).  
 Body model assets (SMPL/SMPL-X/SMPL+H) remain under their respective official licenses.
+
+

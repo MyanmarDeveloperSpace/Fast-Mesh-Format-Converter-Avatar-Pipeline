@@ -4,9 +4,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Optional
-
-import numpy as np
+from typing import Optional
 
 
 def _add_common_model_args(p: argparse.ArgumentParser) -> None:
@@ -37,12 +35,15 @@ def _config_from_args(args: argparse.Namespace):
     )
 
 
-def _load_npz_inputs(path: Path) -> dict[str, np.ndarray]:
+def _load_npz_inputs(path: Path):
+    import numpy as np
+
     data = np.load(path, allow_pickle=False)
     return {k: data[k] for k in data.files}
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
+    import numpy as np
     from .converter import SMPLFitterConverter, maybe_export_obj, save_npz
 
     cfg = _config_from_args(args)
@@ -125,7 +126,6 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
         def run_fit_proxy():
             # Synthetic "fit" proxy: lightweight batched mean op.
-            # This keeps the command runnable without SMPL assets; real mode is below.
             v = task["vertices"]
             bsz = cfg.batch_size
             for i in range(0, len(v), bsz):
@@ -235,6 +235,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .webui import serve
+
+    serve(host=args.host, port=args.port, open_browser=not args.no_browser)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="smplfitter-pipeline", description="CPU-first SMPL/SMPL-X conversion and benchmarking pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -273,6 +280,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect = sub.add_parser("inspect", help="Inspect an NPZ parameter/vertex file")
     p_inspect.add_argument("--input", required=True)
     p_inspect.set_defaults(func=cmd_inspect)
+
+    p_serve = sub.add_parser("serve", help="Start local Web UI for synthetic generation/inspection/benchmark preview")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8000)
+    p_serve.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    p_serve.set_defaults(func=cmd_serve)
 
     return parser
 
